@@ -27,3 +27,6 @@ pibooth_picamera2.py
 
 # Claude state
 .claude/
+
+# Plugin repositories, each with its own git history
+plugins/
