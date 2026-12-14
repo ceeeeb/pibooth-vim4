@@ -55,6 +55,14 @@ class BaseCamera(object):
         if focus or mains_hz:
             LOGGER.warning("Focus and mains frequency are not configurable on this camera")
 
+    def set_low_light_threshold(self, threshold):
+        """Set the mean brightness (0-255) of the scene under which the camera
+        may lengthen its exposure, 0 to never do it. Only the cameras driven
+        through V4L2 support it.
+        """
+        if threshold:
+            LOGGER.warning("Low light mode is not available on this camera")
+
     def _show_overlay(self, text, alpha):
         """Add an image as an overlay.
         """
