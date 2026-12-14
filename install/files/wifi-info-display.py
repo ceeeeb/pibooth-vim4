@@ -4,14 +4,18 @@
 A fullscreen window shows the active WiFi SSID and IP address. The operator
 can either touch the screen to continue (pibooth launches) or tap the
 "Paramètres" button to edit a small subset of pibooth settings (directory,
-footer texts, text color, Nextcloud album name) in place in pibooth.cfg.
+footer texts, text color, Nextcloud album name) in place in pibooth.cfg, or
+to join another Wi-Fi network.
 """
 
 import re
 import subprocess
+import threading
 import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox
+
+from wifi_client import connect, current_network, list_saved_wifi, scan_networks
 
 CONFIG_PATH = Path.home() / ".config" / "pibooth" / "pibooth.cfg"
 
@@ -25,18 +29,7 @@ EDITABLE_FIELDS = [
 
 
 def get_wifi_ssid() -> str:
-    try:
-        result = subprocess.run(
-            ["nmcli", "-t", "-f", "NAME,TYPE", "connection", "show", "--active"],
-            capture_output=True, text=True, timeout=5,
-        )
-        for line in result.stdout.splitlines():
-            name, _, ctype = line.partition(":")
-            if ctype == "802-11-wireless":
-                return name
-    except (subprocess.SubprocessError, FileNotFoundError):
-        pass
-    return "Non connecté"
+    return current_network() or "Non connecté"
 
 
 def get_ip_address() -> str:
@@ -173,6 +166,200 @@ def pick_color_touch(parent: tk.Misc, initial: tuple[int, int, int]) -> tuple[in
     return state["result"]
 
 
+KEYBOARD_DIGITS = "1234567890"
+KEYBOARD_LETTERS = ("azertyuiop", "qsdfghjklm", "wxcvbn,.-")
+KEYBOARD_SYMBOLS = ("!@#$%^&*()", "_+=:;'\"/?\\", "<>[]{}|~`")
+
+
+def ask_text_touch(parent: tk.Misc, title: str, secret: bool = False) -> str | None:
+    """Ask a text on a touch keyboard, return None if cancelled."""
+    dlg = tk.Toplevel(parent)
+    dlg.configure(bg="#1e1e1e")
+    dlg.attributes("-fullscreen", True)
+    dlg.transient(parent)
+    state = {"result": None, "upper": False, "symbols": False}
+
+    tk.Label(dlg, text=title, font=("DejaVu Sans", 30, "bold"),
+             fg="#9ad1ff", bg="#1e1e1e").pack(pady=(25, 10))
+    text = tk.StringVar()
+    entry = tk.Entry(dlg, textvariable=text, font=("DejaVu Sans Mono", 30), show="•" if secret else "",
+                     bg="#2e2e2e", fg="#ffffff", insertbackground="#ffffff", justify="center")
+    entry.pack(fill="x", padx=120, pady=(0, 15), ipady=8)
+    keys = tk.Frame(dlg, bg="#1e1e1e")
+    keys.pack()
+
+    def key(row, label, command, width=3, active=False):
+        tk.Button(row, text=label, font=("DejaVu Sans", 24), width=width, command=command,
+                  bg="#2d6cdf" if active else "#444444", fg="#ffffff",
+                  activebackground="#666666", activeforeground="#ffffff",
+                  borderwidth=0, pady=10).pack(side="left", padx=4, pady=4)
+
+    def toggle(name):
+        state[name] = not state[name]
+        layout()
+
+    def layout():
+        for child in keys.winfo_children():
+            child.destroy()
+        for chars in (KEYBOARD_DIGITS,) + (KEYBOARD_SYMBOLS if state["symbols"] else KEYBOARD_LETTERS):
+            row = tk.Frame(keys, bg="#1e1e1e")
+            row.pack()
+            for char in chars:
+                char = char.upper() if state["upper"] else char
+                key(row, char, lambda c=char: text.set(text.get() + c))
+        row = tk.Frame(keys, bg="#1e1e1e")
+        row.pack()
+        key(row, "⇧ Maj", lambda: toggle("upper"), width=6, active=state["upper"])
+        key(row, "abc" if state["symbols"] else "&?!", lambda: toggle("symbols"), width=4)
+        key(row, "Espace", lambda: text.set(text.get() + " "), width=14)
+        key(row, "⌫", lambda: text.set(text.get()[:-1]), width=4)
+
+    def close(result):
+        state["result"] = result
+        dlg.destroy()
+
+    buttons = tk.Frame(dlg, bg="#1e1e1e")
+    buttons.pack(pady=(20, 0))
+    if secret:
+        tk.Button(buttons, text="Afficher", font=("DejaVu Sans", 22), padx=30, pady=10,
+                  command=lambda: entry.configure(show="" if entry.cget("show") else "•"),
+                  ).pack(side="left", padx=10)
+    tk.Button(buttons, text="Annuler", font=("DejaVu Sans", 22), padx=30, pady=10,
+              command=lambda: close(None)).pack(side="left", padx=10)
+    tk.Button(buttons, text="Valider", font=("DejaVu Sans", 22, "bold"), padx=30, pady=10,
+              bg="#2d6cdf", fg="#ffffff", activebackground="#1f4fa8", activeforeground="#ffffff",
+              command=lambda: close(text.get())).pack(side="left", padx=10)
+
+    layout()
+    dlg.grab_set()
+    parent.wait_window(dlg)
+    return state["result"]
+
+
+def run_in_background(widget: tk.Misc, work, done) -> None:
+    """Run work() out of the Tk loop (nmcli takes seconds), then
+    done(result, error) in it, unless the widget was closed meanwhile."""
+    box = {}
+
+    def target():
+        try:
+            box["result"] = work()
+        except Exception as exc:  # Reported to the operator by done()
+            box["error"] = exc
+
+    thread = threading.Thread(target=target, daemon=True)
+    thread.start()
+
+    def poll():
+        if not widget.winfo_exists():
+            return
+        if thread.is_alive():
+            widget.after(200, poll)
+        else:
+            done(box.get("result"), box.get("error"))
+
+    widget.after(200, poll)
+
+
+def open_wifi_window(parent: tk.Misc, on_change) -> None:
+    """Join a Wi-Fi network: a saved one without password, another one with
+    the password typed on the touch keyboard. on_change() follows a success."""
+    win = tk.Toplevel(parent)
+    win.configure(bg="#1e1e1e")
+    win.attributes("-fullscreen", True)
+    win.transient(parent)
+
+    container = tk.Frame(win, bg="#1e1e1e", padx=60, pady=30)
+    container.pack(expand=True, fill="both")
+    tk.Label(container, text="Wi-Fi", font=("DejaVu Sans", 36, "bold"),
+             fg="#9ad1ff", bg="#1e1e1e").pack(pady=(0, 10))
+    current = tk.Label(container, font=("DejaVu Sans", 22), fg="#ffffff", bg="#1e1e1e")
+    current.pack(pady=(0, 15))
+    networks_list = tk.Listbox(container, font=("DejaVu Sans", 26), height=7, activestyle="none",
+                               bg="#2e2e2e", fg="#ffffff", selectbackground="#2d6cdf",
+                               highlightthickness=0, borderwidth=0)
+    networks_list.pack(fill="x", padx=150)
+    status = tk.Label(container, font=("DejaVu Sans", 22), fg="#ffffff", bg="#1e1e1e", wraplength=1300)
+    status.pack(pady=15)
+    buttons = tk.Frame(container, bg="#1e1e1e")
+    buttons.pack()
+    ssids: list[str] = []
+
+    def show_current():
+        current.configure(text=f"Connecté à : {current_network() or 'aucun réseau'}")
+
+    def report(message, color="#ffffff"):
+        status.configure(text=message, fg=color)
+
+    def busy(flag):
+        for button in (refresh_button, connect_button):
+            button.configure(state="disabled" if flag else "normal")
+
+    def refresh():
+        busy(True)
+        report("Recherche des réseaux…")
+        run_in_background(win, scan_networks, show_networks)
+
+    def show_networks(rows, error):
+        busy(False)
+        if error:
+            report(f"Recherche impossible : {error}", "#ff8080")
+            return
+        networks_list.delete(0, "end")
+        ssids[:] = [ssid for ssid, _signal in rows]
+        for ssid, signal in rows:
+            networks_list.insert("end", f"{ssid}   ({signal} %)")
+        report("" if rows else "Aucun réseau détecté")
+
+    def connect_selected():
+        selection = networks_list.curselection()
+        if not selection:
+            report("Choisissez un réseau dans la liste", "#ffd080")
+            return
+        ssid = ssids[selection[0]]
+        if ssid in list_saved_wifi():
+            attempt(ssid, "", ask_password_on_failure=True)
+        else:
+            ask_password(ssid)
+
+    def ask_password(ssid):
+        password = ask_text_touch(win, f"Mot de passe de « {ssid} »", secret=True)
+        if password is not None:
+            attempt(ssid, password, ask_password_on_failure=False)
+
+    def attempt(ssid, password, ask_password_on_failure):
+        busy(True)
+        report(f"Connexion à « {ssid} »…")
+
+        def done(result, error):
+            busy(False)
+            ok, message = (False, str(error)) if error else result
+            if ok:
+                report(f"Connecté à « {ssid} »", "#80ff80")
+                show_current()
+                on_change()
+            elif ask_password_on_failure:
+                ask_password(ssid)
+            else:
+                report(f"Échec : {message[:200]}", "#ff8080")
+
+        run_in_background(win, lambda: connect(ssid, password), done)
+
+    tk.Button(buttons, text="Retour", font=("DejaVu Sans", 22), padx=30, pady=12,
+              command=win.destroy).pack(side="left", padx=10)
+    refresh_button = tk.Button(buttons, text="Actualiser", font=("DejaVu Sans", 22), padx=30, pady=12,
+                               command=refresh)
+    refresh_button.pack(side="left", padx=10)
+    connect_button = tk.Button(buttons, text="Se connecter", font=("DejaVu Sans", 22, "bold"),
+                               padx=30, pady=12, bg="#2d6cdf", fg="#ffffff",
+                               activebackground="#1f4fa8", activeforeground="#ffffff",
+                               command=connect_selected)
+    connect_button.pack(side="left", padx=10)
+
+    show_current()
+    refresh()
+
+
 class ConfigFile:
     """In-place editor preserving comments, blank lines, and unrelated values."""
 
@@ -218,7 +405,7 @@ class ConfigFile:
         self.path.write_text("\n".join(self.lines) + "\n", encoding="utf-8")
 
 
-def open_settings_window(parent: tk.Tk) -> None:
+def open_settings_window(parent: tk.Tk, on_network_change) -> None:
     try:
         cfg = ConfigFile(CONFIG_PATH)
     except (OSError, KeyError) as exc:
@@ -238,6 +425,21 @@ def open_settings_window(parent: tk.Tk) -> None:
         container, text="Paramètres pibooth",
         font=("DejaVu Sans", 36, "bold"), fg="#9ad1ff", bg="#1e1e1e",
     ).pack(pady=(0, 25))
+
+    wifi_row = tk.Frame(container, bg="#1e1e1e")
+    wifi_row.pack(fill="x", pady=8)
+    tk.Label(wifi_row, text="Wi-Fi", font=("DejaVu Sans", 22),
+             fg="#ffffff", bg="#1e1e1e", width=22, anchor="w").pack(side="left")
+    wifi_value = tk.Label(wifi_row, text=get_wifi_ssid(), font=("DejaVu Sans", 22),
+                          fg="#ffffff", bg="#2e2e2e", anchor="w", padx=10)
+    wifi_value.pack(side="left", fill="x", expand=True, padx=(0, 10))
+
+    def network_changed():
+        wifi_value.configure(text=get_wifi_ssid())
+        on_network_change()
+
+    tk.Button(wifi_row, text="Changer…", font=("DejaVu Sans", 18), padx=15, pady=6,
+              command=lambda: open_wifi_window(win, network_changed)).pack(side="left")
 
     entries: dict[str, dict] = {}
 
@@ -341,12 +543,18 @@ def build_window(ssid: str, ip: str) -> tk.Tk:
     info.pack(expand=True, fill="both", pady=(80, 0))
 
     def add_label(parent, text, font, fg, pady):
-        tk.Label(parent, text=text, font=font, fg=fg, bg="#1e1e1e").pack(pady=pady)
+        label = tk.Label(parent, text=text, font=font, fg=fg, bg="#1e1e1e")
+        label.pack(pady=pady)
+        return label
 
     add_label(info, "Réseau Wi-Fi", ("DejaVu Sans", 48, "bold"), "#9ad1ff", (0, 10))
-    add_label(info, ssid, ("DejaVu Sans", 72, "bold"), "#ffffff", (0, 50))
+    ssid_label = add_label(info, ssid, ("DejaVu Sans", 72, "bold"), "#ffffff", (0, 50))
     add_label(info, "Adresse IP", ("DejaVu Sans", 48, "bold"), "#9ad1ff", (0, 10))
-    add_label(info, ip, ("DejaVu Sans Mono", 72, "bold"), "#ffffff", (0, 50))
+    ip_label = add_label(info, ip, ("DejaVu Sans Mono", 72, "bold"), "#ffffff", (0, 50))
+
+    def show_network():
+        ssid_label.configure(text=get_wifi_ssid())
+        ip_label.configure(text=get_ip_address())
 
     def launch_pibooth():
         root.destroy()
@@ -354,7 +562,7 @@ def build_window(ssid: str, ip: str) -> tk.Tk:
     def open_settings():
         root.config(cursor="arrow")
         try:
-            open_settings_window(root)
+            open_settings_window(root, show_network)
         except Exception as exc:
             messagebox.showerror("Erreur", str(exc), parent=root)
 

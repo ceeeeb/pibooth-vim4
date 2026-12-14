@@ -337,6 +337,7 @@ step_scripts() {
 
     local owner="${PIBOOTH_USER}:${PIBOOTH_USER}"
     install_file gallery.py           "${PIBOOTH_HOME}/gallery.py"           "${owner}" 755
+    install_file wifi_client.py       "${PIBOOTH_HOME}/wifi_client.py"       "${owner}" 644
     install_file wifi-portal.py       "${PIBOOTH_HOME}/wifi-portal.py"       "${owner}" 755
     install_file captive-portal.py    "${PIBOOTH_HOME}/captive-portal.py"    "${owner}" 755
     install_file wifi-info-display.py "${PIBOOTH_HOME}/wifi-info-display.py" "${owner}" 755
