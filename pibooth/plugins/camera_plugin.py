@@ -33,6 +33,7 @@ class CameraPlugin(object):
                        cfg.getboolean('CAMERA', 'flip'),
                        cfg.getboolean('CAMERA', 'delete_internal_memory'))
         cam.set_controls(cfg.getint('CAMERA', 'focus'), cfg.getint('CAMERA', 'mains_hz'))
+        cam.set_low_light_threshold(cfg.getint('CAMERA', 'low_light_threshold'))
         outcome.force_result(cam)
 
     @pibooth.hookimpl

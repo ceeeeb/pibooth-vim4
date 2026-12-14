@@ -208,6 +208,10 @@ DEFAULT = odict((
                 (0,
                  "Mains frequency (50 or 60) filtered against lighting flicker by a V4L2 camera, 0 to keep the camera setting",
                  None, None)),
+            ("low_light_threshold",
+                (0,
+                 "Mean brightness (0-255) of the scene under which a V4L2 camera may lengthen its exposure (slower preview, risk of motion blur), 0 to disable",
+                 None, None)),
         ))
      ),
     ("PRINTER",

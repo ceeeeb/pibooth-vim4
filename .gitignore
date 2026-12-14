@@ -29,4 +29,4 @@ pibooth_picamera2.py
 .claude/
 
 # Plugin repositories, each with its own git history
-plugins/
+/plugins/
