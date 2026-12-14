@@ -52,9 +52,12 @@ button {{ background: #2563eb; color: white; border: none; }}
 
 class Handler(BaseHTTPRequestHandler):
     def _render(self, message=""):
+        networks, refused = scan_networks()
+        if refused and not message:
+            message = f'<div class="msg err">Liste non actualisée : {html.escape(refused)}</div>'
         options = "\n".join(
             f'<option value="{html.escape(s)}">{html.escape(s)} ({sig}%)</option>'
-            for s, sig in scan_networks()
+            for s, sig in networks
         )
         saved = ", ".join(html.escape(n) for n in list_saved_wifi()) or "aucun"
         body = PAGE.format(message=message, options=options, saved=saved).encode()

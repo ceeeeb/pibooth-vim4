@@ -73,10 +73,29 @@ class ConnectTest(unittest.TestCase):
 
 class ScanTest(unittest.TestCase):
 
+    def setUp(self):
+        sleep = mock.patch.object(wifi_client.time, 'sleep')
+        self.sleep = sleep.start()
+        self.addCleanup(sleep.stop)
+
     @mock.patch.object(wifi_client.subprocess, 'run')
     def test_networks_sorted_by_signal_without_duplicates(self, run):
         run.side_effect = [completed(), completed('Voisin:40\nMaison:80\n:90\nMaison:30\nBox:x\n')]
-        self.assertEqual(wifi_client.scan_networks(), [('Maison', 80), ('Voisin', 40)])
+        self.assertEqual(wifi_client.scan_networks(), ([('Maison', 80), ('Voisin', 40)], None))
+
+    @mock.patch.object(wifi_client.subprocess, 'run')
+    def test_waits_for_the_scan_before_listing(self, run):
+        run.side_effect = [completed(), completed('Maison:80\n')]
+        wifi_client.scan_networks()
+        self.sleep.assert_called_once_with(wifi_client.SCAN_SECONDS)
+
+    @mock.patch.object(wifi_client.subprocess, 'run')
+    def test_refused_scan_reported_with_the_known_networks(self, run):
+        refused = subprocess.CompletedProcess([], 1, stdout='', stderr='Error: scan request failed: not authorized.\n')
+        run.side_effect = [refused, completed('Maison:80\n')]
+        self.assertEqual(wifi_client.scan_networks(),
+                         ([('Maison', 80)], 'Error: scan request failed: not authorized.'))
+        self.sleep.assert_not_called()
 
 
 class CurrentNetworkTest(unittest.TestCase):

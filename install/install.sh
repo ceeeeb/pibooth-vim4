@@ -354,6 +354,19 @@ SUDOERS
     sudo visudo -cqf /etc/sudoers.d/wifi-portal || fail "sudoers wifi-portal invalide"
     ok "/etc/sudoers.d/wifi-portal"
 
+    # Chercher les réseaux demande une session locale active : ni le portail
+    # (service systemd) ni l'écran lancé hors de la session graphique n'en ont,
+    # et la liste resterait celle du dernier scan. Le scan ne modifie rien.
+    sudo tee /etc/polkit-1/rules.d/50-pibooth-wifi-scan.rules >/dev/null <<POLKIT
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.freedesktop.NetworkManager.wifi.scan" && subject.user == "${PIBOOTH_USER}") {
+        return polkit.Result.YES;
+    }
+});
+POLKIT
+    sudo chmod 644 /etc/polkit-1/rules.d/50-pibooth-wifi-scan.rules
+    ok "/etc/polkit-1/rules.d/50-pibooth-wifi-scan.rules"
+
     # Les adresses et ports diffèrent si la configuration a été surchargée.
     sudo sed -i \
         -e "s|^LISTEN_ADDRESS = .*|LISTEN_ADDRESS = \"${HOTSPOT_ADDRESS}\"|" \

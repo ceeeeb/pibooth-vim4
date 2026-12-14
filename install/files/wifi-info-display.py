@@ -300,16 +300,20 @@ def open_wifi_window(parent: tk.Misc, on_change) -> None:
         report("Recherche des réseaux…")
         run_in_background(win, scan_networks, show_networks)
 
-    def show_networks(rows, error):
+    def show_networks(scan, error):
         busy(False)
         if error:
             report(f"Recherche impossible : {error}", "#ff8080")
             return
+        rows, refused = scan
         networks_list.delete(0, "end")
         ssids[:] = [ssid for ssid, _signal in rows]
         for ssid, signal in rows:
             networks_list.insert("end", f"{ssid}   ({signal} %)")
-        report("" if rows else "Aucun réseau détecté")
+        if refused:
+            report(f"Liste non actualisée, réseaux déjà connus seulement : {refused}", "#ffd080")
+        else:
+            report("" if rows else "Aucun réseau détecté")
 
     def connect_selected():
         selection = networks_list.curselection()
