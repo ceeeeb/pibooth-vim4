@@ -5,6 +5,7 @@ Connecting goes through 'sudo nmcli device wifi connect' only: the sudoers
 grant of the installer allows nothing else.
 """
 import subprocess
+import time
 
 # wlan1 runs the guest hotspot: client connections must stay on the built-in radio.
 CLIENT_IFACE = "wlan0"
@@ -22,11 +23,22 @@ def list_saved_wifi():
     return rows
 
 
+# Seconds NetworkManager takes to complete a scan once requested
+SCAN_SECONDS = 4
+
+
 def scan_networks():
-    subprocess.run(
+    """Return the networks in range, strongest first, and why they could not
+    be scanned again (None if they were): then they are the last known ones."""
+    rescan = subprocess.run(
         ["nmcli", "device", "wifi", "rescan", "ifname", CLIENT_IFACE],
-        capture_output=True, check=False,
+        capture_output=True, text=True, check=False,
     )
+    refused = None
+    if rescan.returncode == 0:
+        time.sleep(SCAN_SECONDS)
+    else:
+        refused = (rescan.stderr or rescan.stdout).strip() or "nmcli rescan failed"
     out = subprocess.run(
         ["nmcli", "-t", "-f", "SSID,SIGNAL", "device", "wifi", "list",
          "ifname", CLIENT_IFACE],
@@ -46,7 +58,7 @@ def scan_networks():
         except ValueError:
             pass
     rows.sort(key=lambda r: -r[1])
-    return rows
+    return rows, refused
 
 
 # nmcli has no "--" end-of-options sentinel: it reads "--" as a literal profile
