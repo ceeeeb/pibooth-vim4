@@ -43,6 +43,14 @@ def get_cv_camera_proxy(port=None):
 # Width of the live preview stream, its height follows the captures ratio
 PREVIEW_WIDTH = 1280
 
+# Seconds of frames dropped once in the capture mode, for the auto exposure and
+# white balance to settle: the first frame of a new mode is not adjusted yet
+CAPTURE_SETTLE_TIME = 0.5
+
+# Seconds of countdown before the scene brightness is measured, once the lamps
+# lit at the start of the sequence have been taken into account
+LOW_LIGHT_MEASURE_DELAY = 1
+
 
 class CvCamera(BaseCamera):
 
@@ -65,6 +73,9 @@ class CvCamera(BaseCamera):
         super(CvCamera, self).__init__(camera_proxy)
         self._overlay_alpha = 255
         self._preview_resolution = None
+        self._device = None
+        self._low_light_threshold = 0
+        self._low_light_measure_at = None
 
     def _specific_initialization(self):
         """Camera initialization.
@@ -88,6 +99,7 @@ class CvCamera(BaseCamera):
         not expose the latter. UVC cameras forget them when unplugged.
         """
         device = v4l2.find_opened_device()
+        self._device = device
         if not device:
             super(CvCamera, self).set_controls(focus, mains_hz)
             return
@@ -109,6 +121,34 @@ class CvCamera(BaseCamera):
                 LOGGER.warning("Camera %s refuses the %s setting: %s", device, name, ex)
         LOGGER.info("Camera %s: focus %s, mains %s", device,
                     focus or 'auto', "{} Hz".format(mains_hz) if mains_hz else 'unchanged')
+
+    def set_low_light_threshold(self, threshold):
+        """Under this mean brightness (0-255) of the preview, let the camera
+        lengthen its exposure beyond the frame period (V4L2 dynamic frame rate).
+        It is decided at the start of each capture sequence, as the room light
+        changes during an event and a bright scene would be overexposed.
+        """
+        if not 0 <= threshold <= 255:
+            raise ValueError("Invalid low light threshold {} (should be between 0 and 255)".format(threshold))
+        if threshold and not self._device:
+            LOGGER.warning("Low light mode needs a V4L2 camera, disabled")
+            return
+        self._low_light_threshold = threshold
+
+    def _set_low_light(self, enabled):
+        try:
+            v4l2.set_control(self._device, v4l2.CID_EXPOSURE_DYNAMIC_FRAMERATE, int(enabled))
+        except OSError as ex:
+            LOGGER.warning("Camera %s refuses the low light setting: %s", self._device, ex)
+
+    def _adapt_to_light(self, frame):
+        """Switch the low light mode on if the scene is too dark."""
+        brightness = float(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).mean())
+        low_light = brightness < self._low_light_threshold
+        LOGGER.info("Scene brightness %.0f (threshold %s): low light mode %s",
+                    brightness, self._low_light_threshold, 'on' if low_light else 'off')
+        if low_light:
+            self._set_low_light(True)
 
     def _show_overlay(self, text, alpha):
         """Add an image as an overlay.
@@ -141,6 +181,9 @@ class CvCamera(BaseCamera):
         ret, image = self._cam.read()
         if not ret:
             raise IOError("Can not get camera preview image")
+        if self._low_light_measure_at is not None and time.monotonic() >= self._low_light_measure_at:
+            self._low_light_measure_at = None
+            self._adapt_to_light(image)
         image = self._rotate_image(image, self.preview_rotation)
 
         image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
@@ -194,6 +237,10 @@ class CvCamera(BaseCamera):
         """
         self._window = window
         self.preview_flip = flip
+        if self._low_light_threshold and not self._captures:
+            # New sequence: measure the scene as the camera sees it by default
+            self._set_low_light(False)
+            self._low_light_measure_at = time.monotonic() + LOW_LIGHT_MEASURE_DELAY
         self._window.show_image(self._get_preview_image())
 
     def preview_countdown(self, timeout, alpha=80):
@@ -263,9 +310,7 @@ class CvCamera(BaseCamera):
             self._cam.set(cv2.CAP_PROP_ISO_SPEED, self.capture_iso)
 
         LOGGER.debug("Taking capture at resolution %s", self.resolution)
-        ret, image = self._cam.read()
-        if not ret:
-            raise IOError("Can not capture frame")
+        image = self._read_settled_frame()
         image = self._rotate_image(image, self.capture_rotation)
 
         LOGGER.debug("Putting preview resolution back to %s", self._preview_resolution)
@@ -279,6 +324,18 @@ class CvCamera(BaseCamera):
         time.sleep(0.5)  # To let time to see "Smile"
 
         self._hide_overlay()  # If stop_preview() has not been called
+
+    def _read_settled_frame(self):
+        """Return a frame of the current mode, once the camera had time to
+        adjust its exposure and white balance to it.
+        """
+        settled_at = time.monotonic() + CAPTURE_SETTLE_TIME
+        ret, image = self._cam.read()
+        while ret and time.monotonic() < settled_at:
+            ret, image = self._cam.read()
+        if not ret:
+            raise IOError("Can not capture frame")
+        return image
 
     def quit(self):
         """Close the camera driver, it's definitive.
