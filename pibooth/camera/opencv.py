@@ -40,12 +40,16 @@ def get_cv_camera_proxy(port=None):
     return None
 
 
-# Width of the live preview stream, its height follows the captures ratio
-PREVIEW_WIDTH = 1280
+# Smallest length of the longer side of a decoded preview frame: the JPEG
+# frames of the stream are decoded at the coarsest scale (1/2, 1/4 or 1/8) that
+# keeps it, decoding them whole would slow the preview down to a few frames/s
+PREVIEW_MIN_SIZE = 1000
 
-# Seconds of frames dropped once in the capture mode, for the auto exposure and
-# white balance to settle: the first frame of a new mode is not adjusted yet
-CAPTURE_SETTLE_TIME = 0.5
+JPEG_SCALES = ((8, 'IMREAD_REDUCED_COLOR_8'), (4, 'IMREAD_REDUCED_COLOR_4'), (2, 'IMREAD_REDUCED_COLOR_2'))
+
+# Frames that may wait in the driver queue when the capture starts, taken
+# before the photo was announced
+QUEUED_FRAMES = 2
 
 # Seconds of countdown before the scene brightness is measured, once the lamps
 # lit at the start of the sequence have been taken into account
@@ -72,7 +76,7 @@ class CvCamera(BaseCamera):
     def __init__(self, camera_proxy):
         super(CvCamera, self).__init__(camera_proxy)
         self._overlay_alpha = 255
-        self._preview_resolution = None
+        self._preview_decoding = None
         self._device = None
         self._low_light_threshold = 0
         self._low_light_measure_at = None
@@ -84,15 +88,39 @@ class CvCamera(BaseCamera):
         # the raw YUYV one is capped by the USB bandwidth
         self._cam.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))
 
-        # The default mode of UVC cameras is often a 4:3 crop of the sensor:
-        # preview with the captures ratio so that guests see the whole picture
-        width, height = self.resolution
-        self._cam.set(cv2.CAP_PROP_FRAME_WIDTH, PREVIEW_WIDTH)
-        self._cam.set(cv2.CAP_PROP_FRAME_HEIGHT, round(PREVIEW_WIDTH * height / width))
+        # The smaller modes of UVC cameras are crops of the sensor, the preview
+        # would not show what the capture takes: stream at the capture
+        # resolution, with the frames left compressed to choose their decoding
+        self._cam.set(cv2.CAP_PROP_FRAME_WIDTH, self.resolution[0])
+        self._cam.set(cv2.CAP_PROP_FRAME_HEIGHT, self.resolution[1])
+        width = int(self._cam.get(cv2.CAP_PROP_FRAME_WIDTH))
+        height = int(self._cam.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        if (width, height) != tuple(self.resolution):
+            LOGGER.warning("Camera can not capture at %sx%s, falling back to %sx%s",
+                           self.resolution[0], self.resolution[1], width, height)
+        self._cam.set(cv2.CAP_PROP_CONVERT_RGB, 0)
 
-        self._preview_resolution = (self._cam.get(cv2.CAP_PROP_FRAME_WIDTH), self._cam.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        LOGGER.info("Preview resolution is %s", self._preview_resolution)
+        scale, self._preview_decoding = 1, cv2.IMREAD_COLOR
+        for reduction, flag in JPEG_SCALES:
+            if max(width, height) // reduction >= PREVIEW_MIN_SIZE:
+                scale, self._preview_decoding = reduction, getattr(cv2, flag)
+                break
+        LOGGER.info("Camera streams at %sx%s, preview decoded at 1/%s", width, height, scale)
         self._cam.set(cv2.CAP_PROP_ISO_SPEED, self.preview_iso)
+
+    def _read_frame(self, decoding=None):
+        """Read the next frame of the stream, decoded with the given OpenCV
+        imread flag (full scale by default).
+        """
+        ret, frame = self._cam.read()
+        if not ret:
+            raise IOError("Can not read camera frame")
+        if frame.ndim == 3:
+            return frame  # Decoded by a backend which does not keep the JPEG
+        image = cv2.imdecode(frame, cv2.IMREAD_COLOR if decoding is None else decoding)
+        if image is None:
+            raise IOError("Can not decode camera frame")
+        return image
 
     def set_controls(self, focus, mains_hz):
         """Set the focus and the mains frequency through V4L2, as OpenCV does
@@ -178,9 +206,7 @@ class CvCamera(BaseCamera):
         """
         rect = self.get_rect()
 
-        ret, image = self._cam.read()
-        if not ret:
-            raise IOError("Can not get camera preview image")
+        image = self._read_frame(self._preview_decoding)
         if self._low_light_measure_at is not None and time.monotonic() >= self._low_light_measure_at:
             self._low_light_measure_at = None
             self._adapt_to_light(image)
@@ -297,25 +323,12 @@ class CvCamera(BaseCamera):
         if effect not in self.IMAGE_EFFECTS:
             raise ValueError("Invalid capture effect '{}' (choose among {})".format(effect, self.IMAGE_EFFECTS))
 
-        self._cam.set(cv2.CAP_PROP_FRAME_WIDTH, self.resolution[0])
-        self._cam.set(cv2.CAP_PROP_FRAME_HEIGHT, self.resolution[1])
-
-        width = int(self._cam.get(cv2.CAP_PROP_FRAME_WIDTH))
-        height = int(self._cam.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        if (width, height) != tuple(self.resolution):
-            LOGGER.warning("Camera can not capture at %sx%s, falling back to %sx%s",
-                           self.resolution[0], self.resolution[1], width, height)
-
         if self.capture_iso != self.preview_iso:
             self._cam.set(cv2.CAP_PROP_ISO_SPEED, self.capture_iso)
 
-        LOGGER.debug("Taking capture at resolution %s", self.resolution)
-        image = self._read_settled_frame()
-        image = self._rotate_image(image, self.capture_rotation)
-
-        LOGGER.debug("Putting preview resolution back to %s", self._preview_resolution)
-        self._cam.set(cv2.CAP_PROP_FRAME_WIDTH, self._preview_resolution[0])
-        self._cam.set(cv2.CAP_PROP_FRAME_HEIGHT, self._preview_resolution[1])
+        for _ in range(QUEUED_FRAMES):
+            self._cam.grab()
+        image = self._rotate_image(self._read_frame(), self.capture_rotation)
 
         if self.capture_iso != self.preview_iso:
             self._cam.set(cv2.CAP_PROP_ISO_SPEED, self.preview_iso)
@@ -324,18 +337,6 @@ class CvCamera(BaseCamera):
         time.sleep(0.5)  # To let time to see "Smile"
 
         self._hide_overlay()  # If stop_preview() has not been called
-
-    def _read_settled_frame(self):
-        """Return a frame of the current mode, once the camera had time to
-        adjust its exposure and white balance to it.
-        """
-        settled_at = time.monotonic() + CAPTURE_SETTLE_TIME
-        ret, image = self._cam.read()
-        while ret and time.monotonic() < settled_at:
-            ret, image = self._cam.read()
-        if not ret:
-            raise IOError("Can not capture frame")
-        return image
 
     def quit(self):
         """Close the camera driver, it's definitive.
