@@ -13,6 +13,8 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox
 
+from wifi_client import current_network
+
 CONFIG_PATH = Path.home() / ".config" / "pibooth" / "pibooth.cfg"
 
 EDITABLE_FIELDS = [
@@ -25,18 +27,7 @@ EDITABLE_FIELDS = [
 
 
 def get_wifi_ssid() -> str:
-    try:
-        result = subprocess.run(
-            ["nmcli", "-t", "-f", "NAME,TYPE", "connection", "show", "--active"],
-            capture_output=True, text=True, timeout=5,
-        )
-        for line in result.stdout.splitlines():
-            name, _, ctype = line.partition(":")
-            if ctype == "802-11-wireless":
-                return name
-    except (subprocess.SubprocessError, FileNotFoundError):
-        pass
-    return "Non connecté"
+    return current_network() or "Non connecté"
 
 
 def get_ip_address() -> str:

@@ -85,3 +85,16 @@ def connect(ssid, password):
         cmd += ["password", password]
     result = subprocess.run(cmd, capture_output=True, text=True, check=False)
     return result.returncode == 0, (result.stdout + result.stderr).strip()
+
+
+def current_network():
+    """Return the connection of the client interface, or None if it has none
+    (the hotspot one is also active, on another interface)."""
+    try:
+        out = subprocess.run(
+            ["nmcli", "-t", "-g", "GENERAL.CONNECTION", "device", "show", CLIENT_IFACE],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+    except (subprocess.SubprocessError, FileNotFoundError):
+        return None
+    return out.stdout.strip() or None

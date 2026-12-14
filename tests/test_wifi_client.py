@@ -79,5 +79,21 @@ class ScanTest(unittest.TestCase):
         self.assertEqual(wifi_client.scan_networks(), [('Maison', 80), ('Voisin', 40)])
 
 
+class CurrentNetworkTest(unittest.TestCase):
+
+    @mock.patch.object(wifi_client.subprocess, 'run', return_value=completed('wifiduvoisin\n'))
+    def test_connection_of_the_client_interface_not_the_hotspot(self, run):
+        self.assertEqual(wifi_client.current_network(), 'wifiduvoisin')
+        self.assertIn('wlan0', run.call_args.args[0])
+
+    @mock.patch.object(wifi_client.subprocess, 'run', return_value=completed('\n'))
+    def test_not_connected(self, run):
+        self.assertIsNone(wifi_client.current_network())
+
+    @mock.patch.object(wifi_client.subprocess, 'run', side_effect=FileNotFoundError('nmcli'))
+    def test_without_nmcli(self, run):
+        self.assertIsNone(wifi_client.current_network())
+
+
 if __name__ == '__main__':
     unittest.main()
