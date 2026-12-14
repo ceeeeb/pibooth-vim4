@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 
-"""Tests of the OpenCV camera: capture settling and low light mode."""
+"""Tests of the OpenCV camera: stream, preview decoding and low light mode."""
 
 import os
 import unittest
@@ -11,6 +11,7 @@ os.environ.setdefault('SDL_VIDEODRIVER', 'dummy')
 import pygame  # noqa: E402
 
 try:
+    import cv2
     import numpy as np
     from pibooth.camera import opencv
 except ImportError:  # OpenCV is optional
@@ -24,27 +25,34 @@ THRESHOLD = 50
 
 class FakeCapture(object):
 
-    """cv2.VideoCapture serving uniform grey frames, numbered in their first
-    pixel if asked (which changes their brightness)."""
+    """cv2.VideoCapture serving uniform grey frames of the size set, left
+    compressed in JPEG when asked if the backend can (as the V4L2 one)."""
 
-    def __init__(self, brightness, numbered=False):
+    def __init__(self, brightness, keeps_jpeg=True):
         self.brightness = brightness
-        self.numbered = numbered
+        self.keeps_jpeg = keeps_jpeg
         self.properties = {}
-        self.reads = 0
+        self.settings = []
+        self.grabs = 0
 
     def set(self, prop, value):
         self.properties[prop] = value
+        self.settings.append(prop)
         return True
 
     def get(self, prop):
         return self.properties.get(prop, 0)
 
+    def grab(self):
+        self.grabs += 1
+        return True
+
     def read(self):
-        self.reads += 1
-        frame = np.full((72, 128, 3), self.brightness, dtype=np.uint8)
-        if self.numbered:
-            frame[0, 0] = min(self.reads, 255)
+        width = int(self.properties.get(cv2.CAP_PROP_FRAME_WIDTH, 128))
+        height = int(self.properties.get(cv2.CAP_PROP_FRAME_HEIGHT, 72))
+        frame = np.full((height, width, 3), self.brightness, dtype=np.uint8)
+        if self.keeps_jpeg and self.properties.get(cv2.CAP_PROP_CONVERT_RGB) == 0:
+            return True, cv2.imencode('.jpg', frame)[1].reshape(1, -1)
         return True, frame
 
 
@@ -148,25 +156,71 @@ class LowLightTest(unittest.TestCase):
 
 
 @unittest.skipIf(opencv is None, "OpenCV is not installed")
-class CaptureSettleTest(unittest.TestCase):
+class StreamTest(unittest.TestCase):
 
-    def test_capture_keeps_a_frame_read_after_the_settle_time(self):
-        cam = opencv.CvCamera(FakeCapture(100, numbered=True))
-        cam.initialize(100, (1280, 720))
-        with mock.patch.object(opencv, 'CAPTURE_SETTLE_TIME', 0.05, create=True), \
-                mock.patch.object(opencv.time, 'sleep'):
-            cam.capture()
-        frame, _effect = cam._captures[0]
-        self.assertGreater(frame[0, 0, 0], 1, "the first frame of the capture mode was kept")
+    def camera(self, resolution, capture=None):
+        cam = opencv.CvCamera(capture or FakeCapture(100))
+        cam.initialize(100, resolution)
+        return cam
 
-    def test_capture_without_settle_time_keeps_the_first_frame(self):
-        cam = opencv.CvCamera(FakeCapture(100, numbered=True))
-        cam.initialize(100, (1280, 720))
-        with mock.patch.object(opencv, 'CAPTURE_SETTLE_TIME', 0), \
-                mock.patch.object(opencv.time, 'sleep'):
+    def preview_frame(self, cam):
+        return cam._read_frame(cam._preview_decoding)
+
+    def capture_frame(self, cam):
+        with mock.patch.object(opencv.time, 'sleep'):
             cam.capture()
-        frame, _effect = cam._captures[0]
-        self.assertEqual(frame[0, 0, 0], 1)
+        return cam._captures[-1][0]
+
+    def test_stream_runs_at_the_capture_resolution(self):
+        cam = self.camera((4000, 2000))
+        self.assertEqual(cam._cam.get(cv2.CAP_PROP_FRAME_WIDTH), 4000)
+        self.assertEqual(cam._cam.get(cv2.CAP_PROP_FRAME_HEIGHT), 2000)
+
+    def test_capture_keeps_the_mode_of_the_preview(self):
+        """The smaller modes are sensor crops: a mode switch would capture
+        another field than the one shown."""
+        cam = self.camera((4000, 2000))
+        settings = len(cam._cam.settings)
+        self.capture_frame(cam)
+        modes = [prop for prop in cam._cam.settings[settings:]
+                 if prop in (cv2.CAP_PROP_FRAME_WIDTH, cv2.CAP_PROP_FRAME_HEIGHT)]
+        self.assertEqual(modes, [])
+
+    def test_preview_decoded_at_reduced_scale_capture_at_full_scale(self):
+        cam = self.camera((4000, 2000))
+        self.assertEqual(self.preview_frame(cam).shape, (500, 1000, 3))
+        self.assertEqual(self.capture_frame(cam).shape, (2000, 4000, 3))
+
+    def test_preview_scale_keeps_the_minimum_size(self):
+        self.assertEqual(self.preview_frame(self.camera((2000, 1000))).shape, (500, 1000, 3))
+
+    def test_preview_under_the_minimum_size_is_decoded_whole(self):
+        self.assertEqual(self.preview_frame(self.camera((1998, 999))).shape, (999, 1998, 3))
+
+    def test_portrait_stream_scaled_on_its_longer_side(self):
+        self.assertEqual(self.preview_frame(self.camera((2000, 4000))).shape, (1000, 500, 3))
+
+    def test_capture_skips_the_queued_frames(self):
+        cam = self.camera((1280, 720))
+        self.capture_frame(cam)
+        self.assertEqual(cam._cam.grabs, opencv.QUEUED_FRAMES)
+
+    def test_backend_decoding_frames_itself_still_works(self):
+        cam = self.camera((4000, 2000), FakeCapture(100, keeps_jpeg=False))
+        self.assertEqual(self.preview_frame(cam).shape, (2000, 4000, 3))
+        self.assertEqual(self.capture_frame(cam).shape, (2000, 4000, 3))
+
+    def test_undecodable_frame_raises(self):
+        cam = self.camera((1280, 720))
+        cam._cam.read = lambda: (True, np.zeros((1, 16), dtype=np.uint8))
+        with self.assertRaises(IOError):
+            self.preview_frame(cam)
+
+    def test_failed_read_raises(self):
+        cam = self.camera((1280, 720))
+        cam._cam.read = lambda: (False, None)
+        with self.assertRaises(IOError):
+            self.preview_frame(cam)
 
 
 if __name__ == '__main__':
